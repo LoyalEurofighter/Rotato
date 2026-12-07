@@ -1,0 +1,86 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isMember(groupId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+    }
+
+    function isGroupAdmin(groupId) {
+      return isMember(groupId) &&
+        get(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Per-user group membership index (written by Cloud Functions on create/join)
+    match /users/{uid}/groups/{groupId} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Invite codes are resolved exclusively by Cloud Functions to prevent enumeration
+    match /inviteCodes/{code} {
+      allow read, write: if false;
+    }
+
+    match /groups/{groupId} {
+      allow read: if isMember(groupId);
+      allow create: if false; // Created via createGroup Cloud Function
+      allow update: if isGroupAdmin(groupId)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['inviteCode', 'memberCount', 'createdBy']);
+      allow delete: if isGroupAdmin(groupId);
+
+      // Unlimited members stored in subcollection (avoids 1MB array document cap)
+      match /members/{memberId} {
+        allow read: if isMember(groupId);
+        // Joining, leaving, and fairness score updates are enforced by Cloud Functions
+        allow write: if false;
+      }
+
+      // Tasks with recurrence & fairness weight
+      match /tasks/{taskId} {
+        allow read: if isMember(groupId);
+        allow create: if isMember(groupId)
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 140
+          && request.resource.data.weight is int
+          && request.resource.data.weight >= 1
+          && request.resource.data.weight <= 5
+          && request.resource.data.status == 'PENDING';
+        allow update: if isMember(groupId)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completedAt']);
+        allow delete: if isMember(groupId);
+      }
+
+      // Issued punishments (mutations handled via Cloud Functions for consistency)
+      match /punishments/{punishmentId} {
+        allow read: if isMember(groupId);
+        allow write: if false;
+      }
+
+      // Group-configurable punishment pool
+      match /punishmentPool/{templateId} {
+        allow read: if isMember(groupId);
+        allow create, update: if isMember(groupId)
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.severity is int
+          && request.resource.data.severity >= 1
+          && request.resource.data.severity <= 3;
+        allow delete: if isMember(groupId);
+      }
+
+      // Append-only activity feed written by Cloud Functions
+      match /activity/{activityId} {
+        allow read: if isMember(groupId);
+        allow write: if false;
+      }
+    }
+  }
+}
