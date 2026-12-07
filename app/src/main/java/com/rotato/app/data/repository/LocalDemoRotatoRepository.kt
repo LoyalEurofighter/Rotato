@@ -104,8 +104,9 @@ class LocalDemoRotatoRepository : RotatoRepository {
                 recurrence = RecurrenceRule.DAILY,
                 assigneeId = "member-zoe",
                 assigneeName = "Zoe Brooks",
+                previousAssigneeId = user.uid,
                 status = TaskStatus.PENDING,
-                dueAt = now + dayMs,
+                dueAt = now + 2 * 3_600_000L,
                 punishmentTitle = "Buy coffee for the group"
             ),
             RotatoTask(
@@ -117,8 +118,9 @@ class LocalDemoRotatoRepository : RotatoRepository {
                 recurrence = RecurrenceRule.WEEKLY,
                 assigneeId = user.uid,
                 assigneeName = user.displayName,
+                previousAssigneeId = "member-maya",
                 status = TaskStatus.PENDING,
-                dueAt = now + 2 * dayMs,
+                dueAt = now + dayMs,
                 punishmentTitle = "Cover next trash + recycling double shift"
             ),
             RotatoTask(
@@ -130,8 +132,9 @@ class LocalDemoRotatoRepository : RotatoRepository {
                 recurrence = RecurrenceRule.BIWEEKLY,
                 assigneeId = "member-liam",
                 assigneeName = "Liam Patel",
+                previousAssigneeId = "member-zoe",
                 status = TaskStatus.PENDING,
-                dueAt = now + 4 * dayMs,
+                dueAt = now + 3 * dayMs,
                 punishmentTitle = "Bring snacks to movie night"
             ),
             RotatoTask(
@@ -143,9 +146,23 @@ class LocalDemoRotatoRepository : RotatoRepository {
                 recurrence = RecurrenceRule.MONTHLY,
                 assigneeId = "member-maya",
                 assigneeName = "Maya Chen",
+                previousAssigneeId = "member-liam",
                 status = TaskStatus.PENDING,
                 dueAt = now + 5 * dayMs,
                 punishmentTitle = "Buy coffee for the group"
+            ),
+            RotatoTask(
+                id = "task-5",
+                groupId = groupId,
+                title = "Wipe stove & microwave",
+                description = "Quick kitchen refresh after Sunday dinner.",
+                weight = 2,
+                recurrence = RecurrenceRule.ONCE,
+                assigneeId = user.uid,
+                assigneeName = user.displayName,
+                status = TaskStatus.COMPLETED,
+                dueAt = now - dayMs,
+                completedAt = now - 12 * 3_600_000L
             )
         )
 

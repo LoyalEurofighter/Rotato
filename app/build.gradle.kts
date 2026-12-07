@@ -64,8 +64,10 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material3:material3-window-size-class")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.4")
+    implementation("androidx.datastore:datastore-preferences:1.1.1")
 
     // Firebase
     implementation(platform("com.google.firebase:firebase-bom:33.5.1"))
@@ -83,3 +85,29 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+tasks.register("checkNoHardcodedColors") {
+    group = "verification"
+    description = "Fails if hardcoded colors (Color(0x..., Color.White/Black/Gray) appear outside ui/theme/."
+    doLast {
+        val forbidden = Regex("""Color\s*\(\s*0x|Color\.(White|Black|Gray|LightGray|DarkGray)\b""")
+        val srcRoot = file("src/main/java")
+        val violations = mutableListOf<String>()
+        srcRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filterNot { it.invariantSeparatorsPath.contains("/ui/theme/") }
+            .forEach { ktFile ->
+                ktFile.readLines().forEachIndexed { idx, line ->
+                    if (forbidden.containsMatchIn(line)) {
+                        violations += "${ktFile.relativeTo(projectDir)}:${idx + 1}: ${line.trim()}"
+                    }
+                }
+            }
+        if (violations.isNotEmpty()) {
+            throw GradleException(
+                "Hardcoded colors found outside ui/theme/:\n" + violations.joinToString("\n")
+            )
+        }
+    }
+}
+

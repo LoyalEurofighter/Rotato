@@ -1,6 +1,7 @@
 package com.rotato.app.ui
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.FirebaseApp
 import com.rotato.app.data.model.ActivityItem
@@ -11,16 +12,38 @@ import com.rotato.app.data.model.RecurrenceRule
 import com.rotato.app.data.model.RotatoGroup
 import com.rotato.app.data.model.RotatoTask
 import com.rotato.app.data.model.RotatoUser
+import com.rotato.app.data.model.TaskStatus
 import com.rotato.app.data.repository.FirebaseRotatoRepository
 import com.rotato.app.data.repository.LocalDemoRotatoRepository
 import com.rotato.app.data.repository.RotatoRepository
+import com.rotato.app.data.repository.SettingsRepository
+import com.rotato.app.domain.FairnessEngine
+import com.rotato.app.ui.theme.ThemeMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class MemberOdds(
+    val member: GroupMember,
+    val memberIndex: Int,
+    val probabilityPercent: Int,
+    val totalWorkload: Int,
+    val reason: String
+)
+
+data class ShuffleRevealItem(
+    val task: RotatoTask,
+    val pickedMember: GroupMember,
+    val pickedMemberIndex: Int,
+    val odds: List<MemberOdds>,
+    val reasons: List<String>
+)
 
 data class RotatoUiState(
     val user: RotatoUser? = null,
@@ -34,10 +57,25 @@ data class RotatoUiState(
     val punishments: List<Punishment> = emptyList(),
     val punishmentPool: List<PunishmentTemplate> = emptyList(),
     val activity: List<ActivityItem> = emptyList(),
+    val lastShuffleReveal: List<ShuffleRevealItem> = emptyList(),
     val message: String? = null
 )
 
-class RotatoViewModel : ViewModel() {
+class RotatoViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val settingsRepository = SettingsRepository(application.applicationContext)
+
+    val themeMode: StateFlow<ThemeMode> = settingsRepository.themeMode.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = ThemeMode.SYSTEM
+    )
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            settingsRepository.setThemeMode(mode)
+        }
+    }
 
     private val hasRealFirebase: Boolean = runCatching {
         val projectId = FirebaseApp.getInstance().options.projectId
@@ -285,9 +323,121 @@ class RotatoViewModel : ViewModel() {
 
     fun shuffleTasks() {
         val groupId = _uiState.value.selectedGroup?.id ?: return
+        val beforeTasks = _uiState.value.tasks
+        val members = _uiState.value.members
         runAction {
-            repository.shuffleTasks(groupId).getOrThrow()
+            val resultMessage = repository.shuffleTasks(groupId).getOrThrow()
+            val afterTasks = _uiState.value.tasks
+            val reveal = computeShuffleReveal(beforeTasks, afterTasks, members)
+            _uiState.update { it.copy(lastShuffleReveal = reveal) }
+            resultMessage
         }
+    }
+
+    fun openRevealForPendingTasks() {
+        val state = _uiState.value
+        if (state.members.isEmpty()) return
+        val reveal = computeShuffleReveal(state.tasks, state.tasks, state.members)
+        _uiState.update { it.copy(lastShuffleReveal = reveal) }
+    }
+
+    fun clearShuffleReveal() {
+        _uiState.update { it.copy(lastShuffleReveal = emptyList()) }
+    }
+
+    private fun computeShuffleReveal(
+        beforeTasks: List<RotatoTask>,
+        afterTasks: List<RotatoTask>,
+        members: List<GroupMember>
+    ): List<ShuffleRevealItem> {
+        if (members.isEmpty()) return emptyList()
+        val orderedMembers = members.sortedBy { it.joinedAt }
+        val indexByUid = orderedMembers.withIndex().associate { (i, m) -> m.uid to i }
+        val beforeById = beforeTasks.associateBy { it.id }
+
+        val pendingAfter = afterTasks
+            .filter { it.status == TaskStatus.PENDING }
+            .sortedByDescending { it.weight }
+
+        val runningPending = mutableMapOf<String, Int>()
+        return pendingAfter.mapNotNull { task ->
+            val picked = orderedMembers.firstOrNull { it.uid == task.assigneeId } ?: return@mapNotNull null
+            val previousId = beforeById[task.id]?.assigneeId?.ifBlank { task.previousAssigneeId }
+                ?: task.previousAssigneeId.ifBlank { null }
+
+            val minWorkload = orderedMembers.minOf { it.totalPoints + (runningPending[it.uid] ?: 0) }
+            val rawWeights = orderedMembers.map { m ->
+                FairnessEngine.computeSelectionWeight(
+                    member = m,
+                    pendingPoints = runningPending[m.uid] ?: 0,
+                    minWorkload = minWorkload,
+                    previousAssigneeId = previousId,
+                    memberCount = orderedMembers.size
+                )
+            }
+            val totalWeight = rawWeights.sum().coerceAtLeast(0.0001)
+            val odds = orderedMembers.mapIndexed { idx, m ->
+                val pct = ((rawWeights[idx] / totalWeight) * 100.0).toInt().coerceIn(1, 99)
+                val workload = m.totalPoints + (runningPending[m.uid] ?: 0)
+                val reason = buildMemberReason(
+                    member = m,
+                    workload = workload,
+                    minWorkload = minWorkload,
+                    isPrevious = orderedMembers.size > 1 && m.uid == previousId
+                )
+                MemberOdds(
+                    member = m,
+                    memberIndex = indexByUid[m.uid] ?: idx,
+                    probabilityPercent = pct,
+                    totalWorkload = workload,
+                    reason = reason
+                )
+            }.sortedByDescending { it.probabilityPercent }
+
+            val pickedOdds = odds.firstOrNull { it.member.uid == picked.uid }
+            val reasons = buildList {
+                val pickedWorkload = picked.totalPoints + (runningPending[picked.uid] ?: 0)
+                if (pickedWorkload == minWorkload) {
+                    add("Lowest current workload ($pickedWorkload pts) gave ${picked.displayName} the highest draw weight.")
+                } else {
+                    val delta = pickedWorkload - minWorkload
+                    add("Workload was $pickedWorkload pts (+$delta above lightest member), yielding ${pickedOdds?.probabilityPercent ?: 0}% odds.")
+                }
+                if (!previousId.isNullOrBlank() && previousId != picked.uid) {
+                    val prevName = orderedMembers.firstOrNull { it.uid == previousId }?.displayName ?: "previous assignee"
+                    add("Repeat-assignee penalty lowered $prevName's chance so chores rotate cleanly.")
+                }
+                if (picked.missedCount > 0) {
+                    add("Accountability boost (+${picked.missedCount * 15}%) applied from ${picked.missedCount} missed chore(s).")
+                }
+            }
+
+            runningPending[picked.uid] = (runningPending[picked.uid] ?: 0) + task.weight
+            ShuffleRevealItem(
+                task = task,
+                pickedMember = picked,
+                pickedMemberIndex = indexByUid[picked.uid] ?: 0,
+                odds = odds,
+                reasons = reasons
+            )
+        }
+    }
+
+    private fun buildMemberReason(
+        member: GroupMember,
+        workload: Int,
+        minWorkload: Int,
+        isPrevious: Boolean
+    ): String {
+        val parts = mutableListOf<String>()
+        if (workload == minWorkload) {
+            parts += "Lightest load ($workload pts)"
+        } else {
+            parts += "$workload pts (+${workload - minWorkload})"
+        }
+        if (isPrevious) parts += "had it last"
+        if (member.missedCount > 0) parts += "+${member.missedCount * 15}% nudge"
+        return parts.joinToString(" • ")
     }
 
     fun addPunishmentTemplate(title: String, description: String, severity: Int) {
